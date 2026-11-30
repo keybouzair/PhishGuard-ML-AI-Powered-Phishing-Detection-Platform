@@ -144,6 +144,30 @@ def init_db():
                 )
             ''')
 
+            # Feedback table (active learning & deduplication)
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS feedback (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    predicted_label INTEGER NOT NULL,
+                    user_label INTEGER NOT NULL,
+                    comment TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(username, url, predicted_label)
+                )
+            ''')
+
+            # Performance indexes
+            cursor.execute('''
+                CREATE INDEX IF NOT EXISTS idx_url_checks_user_time
+                ON url_checks (username, checked_at DESC)
+            ''')
+            cursor.execute('''
+                CREATE INDEX IF NOT EXISTS idx_activity_log_time
+                ON activity_log (timestamp DESC)
+            ''')
+
             # A-03: Only seed demo users when explicitly opted-in
             if os.environ.get('PHISHGUARD_CREATE_DEMO_USERS') == '1':
                 _seed_demo_users(cursor)
@@ -215,6 +239,20 @@ def get_all_users():
     with get_db() as conn:
         cursor = conn.cursor()
         cursor.execute('SELECT * FROM users ORDER BY created_at DESC')
+        return cursor.fetchall()
+
+
+def get_all_users_with_counts():
+    """Get all users with URL check counts in a single aggregated query (avoids N+1)."""
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT u.*, COUNT(c.id) AS url_count
+            FROM users u
+            LEFT JOIN url_checks c ON u.username = c.username
+            GROUP BY u.id
+            ORDER BY u.created_at DESC
+        ''')
         return cursor.fetchall()
 
 
@@ -518,19 +556,36 @@ def get_user_activity(username, limit=50):
 
 
 def feedback_already_recorded(username: str, url: str, predicted_label: int) -> bool:
-    """C-10: Check whether this user already recorded feedback for this URL+label."""
-    safe_action = 'Model Feedback'
+    """Check whether this user already recorded feedback for this URL+label."""
     with get_db() as conn:
         cursor = conn.cursor()
         cursor.execute(
             '''
-            SELECT 1 FROM activity_log
-            WHERE username = ? AND action = ? AND details LIKE ?
+            SELECT 1 FROM feedback
+            WHERE username = ? AND url = ? AND predicted_label = ?
             LIMIT 1
             ''',
-            (username, safe_action, f'url={url}, predicted={predicted_label},%'),
+            (username, url, predicted_label),
         )
         return cursor.fetchone() is not None
+
+
+def record_feedback(username: str, url: str, predicted_label: int, user_label: int, comment: str = '') -> bool:
+    """Persist user feedback in dedicated table; returns False if duplicate."""
+    with get_db() as conn:
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                '''
+                INSERT INTO feedback (username, url, predicted_label, user_label, comment)
+                VALUES (?, ?, ?, ?, ?)
+                ''',
+                (username, url, predicted_label, user_label, comment),
+            )
+            conn.commit()
+            return True
+        except sqlite3.IntegrityError:
+            return False
 
 
 # ============== Export Functions ==============

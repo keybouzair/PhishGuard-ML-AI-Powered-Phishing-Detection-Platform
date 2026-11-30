@@ -3,7 +3,14 @@
 (function() {
     'use strict';
     
-    const API_BASE_URL = 'http://localhost:5000';
+    let API_BASE_URL = 'http://localhost:5001';
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.sync) {
+        chrome.storage.sync.get(['apiBaseUrl'], (items) => {
+            if (items && items.apiBaseUrl) {
+                API_BASE_URL = items.apiBaseUrl.replace(/\/+$/, '');
+            }
+        });
+    }
     
     // Configuration
     const CONFIG = {
@@ -169,7 +176,7 @@
         }
         
         try {
-            const response = await fetch(`${API_BASE_URL}/api/check_url`, {
+            const response = await fetch(`${API_BASE_URL}/api/check`, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json'
@@ -181,7 +188,8 @@
                 throw new Error('API request failed');
             }
             
-            const result = await response.json();
+            const payload = await response.json();
+            const result = payload.data || payload;
             urlCache.set(url, result);
             
             return result;

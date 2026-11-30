@@ -1,13 +1,13 @@
 """Runtime inference engine with one-time model loading.
 
 Load order:
-1) Unified pipeline artifact (phishing_pipeline.joblib / .pkl)
-2) Legacy runtime model (phishingdetection.pkl)
+1) Unified pipeline artifact (phishing_pipeline.joblib)
+2) Legacy runtime model (phishingdetection.joblib / simple_model.joblib + optional scaler)
 3) Simple classifier fallback
 
-Security: A-07 — All model files are loaded via joblib (not raw pickle).
-          SHA-256 hashes are verified from MODEL_MANIFEST.json when present.
-          The pipeline's n_features_in_ is validated at load time (C-23).
+Security: A-07 — All model files are loaded via joblib (never raw pickle.load).
+          SHA-256 hashes are verified fail-closed when MODEL_MANIFEST.json exists.
+          Pipeline feature count is validated at load time (C-23).
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from typing import Any, Optional
 
 import joblib
 
-from ml.feature_pipeline import build_feature_frame
+from ml.feature_pipeline import FEATURE_NAMES, build_feature_frame
 
 logger = logging.getLogger("phishing_app.ml")
 
@@ -29,10 +29,13 @@ class InferenceEngine:
     def __init__(self, model_dir: str = "model"):
         self.model_dir = model_dir
         self.pipeline_model: Optional[Any] = None
+        self.threshold: float = 0.5
         self.legacy_model: Optional[Any] = None
+        self.legacy_scaler: Optional[Any] = None
         self.simple_predict_url = None
         self.source = "none"
-        self._manifest: dict = {}
+        self._manifest: dict[str, str] = {}
+        self._manifest_loaded = False
         self._load_manifest()
         self._load_once()
 
@@ -43,26 +46,31 @@ class InferenceEngine:
         manifest_path = os.path.join(self.model_dir, "MODEL_MANIFEST.json")
         if os.path.exists(manifest_path):
             try:
-                with open(manifest_path, "r") as f:
-                    self._manifest = json.load(f)
-                logger.info("Model manifest loaded with %d entries", len(self._manifest))
+                with open(manifest_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    self._manifest = data
+                    self._manifest_loaded = True
+                    logger.info("Model manifest loaded with %d entries", len(self._manifest))
             except Exception as e:
                 logger.error("Failed to load model manifest: %s", e)
 
     def _verify_file_hash(self, path: str) -> bool:
-        """Verify SHA-256 hash of model file against manifest (A-07).
-
-        If no manifest entry exists for this file, verification is skipped
-        (we log a warning but allow loading for development convenience).
-        """
+        """Verify SHA-256 hash of model file against MODEL_MANIFEST.json (fail-closed)."""
         basename = os.path.basename(path)
-        expected_hash = self._manifest.get(basename)
-        if expected_hash is None:
+        if not self._manifest_loaded:
             logger.warning(
-                "No manifest entry for %s — skipping hash verification "
-                "(create MODEL_MANIFEST.json for production)", basename
+                "MODEL_MANIFEST.json missing — skipping hash check for %s", basename
             )
             return True
+
+        expected_hash = self._manifest.get(basename)
+        if expected_hash is None:
+            logger.error(
+                "INTEGRITY FAILURE: %s is absent from MODEL_MANIFEST.json — refusing to load",
+                basename,
+            )
+            return False
 
         sha = hashlib.sha256()
         with open(path, "rb") as f:
@@ -72,9 +80,12 @@ class InferenceEngine:
         if actual != expected_hash:
             logger.error(
                 "INTEGRITY FAILURE: %s expected sha256=%s, got %s — refusing to load",
-                basename, expected_hash, actual,
+                basename,
+                expected_hash,
+                actual,
             )
             return False
+
         logger.info("Model %s integrity verified (sha256=%s)", basename, actual[:16])
         return True
 
@@ -96,27 +107,42 @@ class InferenceEngine:
         self.source = "none"
 
     def _load_pipeline_model(self) -> bool:
-        for name in ("phishing_pipeline.joblib",):
-            path = os.path.join(self.model_dir, name)
-            if os.path.exists(path):
-                if not self._verify_file_hash(path):
-                    continue
-                try:
-                    model = joblib.load(path)
-                    # C-23: validate expected feature count at load time
-                    expected = getattr(model, "n_features_in_", None)
-                    if expected is not None:
-                        logger.info("Pipeline expects %d features", expected)
-                    self.pipeline_model = model
-                    return True
-                except Exception as e:
-                    logger.error("Failed to load pipeline model %s: %s", name, e)
-                    continue
-        return False
+        path = os.path.join(self.model_dir, "phishing_pipeline.joblib")
+        if not os.path.exists(path):
+            return False
+        if not self._verify_file_hash(path):
+            return False
+
+        try:
+            loaded = joblib.load(path)
+            if isinstance(loaded, dict) and "pipeline" in loaded:
+                model = loaded["pipeline"]
+                threshold = float(loaded.get("threshold", 0.5))
+            else:
+                model = loaded
+                threshold = 0.5
+
+            expected = getattr(model, "n_features_in_", None)
+            if expected is not None and expected != len(FEATURE_NAMES):
+                logger.error(
+                    "Pipeline feature mismatch: model expects %d features, pipeline provides %d",
+                    expected,
+                    len(FEATURE_NAMES),
+                )
+                return False
+
+            self.pipeline_model = model
+            self.threshold = threshold
+            logger.info(
+                "Loaded unified pipeline from %s (threshold=%.3f)", path, self.threshold
+            )
+            return True
+        except Exception as e:
+            logger.error("Failed to load pipeline model %s: %s", path, e)
+            return False
 
     def _load_legacy_model(self) -> bool:
         """Load legacy model using joblib (A-07: never use raw pickle.load)."""
-        # A-07: Only support .joblib format for legacy model
         for name in ("phishingdetection.joblib", "simple_model.joblib"):
             path = os.path.join(self.model_dir, name)
             if not os.path.exists(path):
@@ -125,19 +151,31 @@ class InferenceEngine:
                 continue
             try:
                 model = joblib.load(path)
+                expected = getattr(model, "n_features_in_", None)
+                if expected is not None and expected != len(FEATURE_NAMES):
+                    logger.warning(
+                        "Legacy model %s expects %d features (current pipeline has %d); skipping",
+                        name,
+                        expected,
+                        len(FEATURE_NAMES),
+                    )
+                    continue
+
+                scaler_path = os.path.join(self.model_dir, "simple_scaler.joblib")
+                if name == "simple_model.joblib" and os.path.exists(scaler_path):
+                    if self._verify_file_hash(scaler_path):
+                        self.legacy_scaler = joblib.load(scaler_path)
+
                 self.legacy_model = model
                 logger.info("Loaded legacy model from %s", name)
                 return True
             except Exception as e:
                 logger.error("Failed to load legacy model %s: %s", name, e)
 
-        # Check for .pkl files — log a clear error instead of loading
         pkl_path = os.path.join(self.model_dir, "phishingdetection.pkl")
         if os.path.exists(pkl_path):
             logger.error(
-                "A-07: Refusing to load %s via pickle.load() — "
-                "convert to .joblib format using: "
-                "joblib.dump(model, 'model/phishingdetection.joblib')",
+                "A-07: Refusing to load %s via pickle.load() — convert to .joblib format",
                 pkl_path,
             )
         return False
@@ -154,13 +192,15 @@ class InferenceEngine:
     def is_available(self) -> bool:
         return self.source != "none"
 
-    def _predict_with_model(self, model: Any, url: str) -> dict:
+    def _predict_with_model(self, model: Any, url: str, scaler: Optional[Any] = None) -> dict:
         features = build_feature_frame(url)
-        pred = int(model.predict(features)[0])
+        model_input = scaler.transform(features.values) if scaler is not None else features
 
         if hasattr(model, "predict_proba"):
-            proba = float(model.predict_proba(features)[0][1])
+            proba = float(model.predict_proba(model_input)[0][1])
+            pred = 1 if proba >= self.threshold else 0
         else:
+            pred = int(model.predict(model_input)[0])
             proba = 1.0 if pred == 1 else 0.0
 
         return {
@@ -177,7 +217,7 @@ class InferenceEngine:
             return out
 
         if self.legacy_model is not None:
-            out = self._predict_with_model(self.legacy_model, url)
+            out = self._predict_with_model(self.legacy_model, url, scaler=self.legacy_scaler)
             out["source"] = "legacy"
             return out
 
@@ -185,13 +225,12 @@ class InferenceEngine:
             r = self.simple_predict_url(url)
             pred = 1 if r.get("is_phishing") else 0
             score = float(r.get("prediction_score", 0.0))
-            out = {
+            return {
                 "label": pred,
                 "is_phishing": pred == 1,
                 "probability": max(0.0, min(1.0, score / 100.0)),
                 "score_percent": round(score, 2),
                 "source": "simple",
             }
-            return out
 
         raise RuntimeError("No inference model is available")

@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8"/>
   <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+  <meta name="csrf-token" content="{{ csrf_token() }}"/>
   <title>PhishGuard-ML Dashboard</title>
   <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
   <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=swap" rel="stylesheet"/>
@@ -937,16 +938,20 @@
       const bubbleClass = isUser 
         ? 'bg-primary text-on-primary rounded-l-xl rounded-br-xl' 
         : 'bg-surface-container rounded-r-xl rounded-bl-xl text-on-surface';
-        
-      msgDiv.innerHTML = `
-        ${avatarHtml}
-        <div class="${bubbleClass} p-2.5 max-w-[80%] leading-relaxed break-words">
-          ${text}
-        </div>
-      `;
-      
+
+      msgDiv.innerHTML = avatarHtml;
+      const bubble = document.createElement('div');
+      bubble.className = `${bubbleClass} p-2.5 max-w-[80%] leading-relaxed break-words`;
+      bubble.textContent = text;
+      msgDiv.appendChild(bubble);
+
       container.appendChild(msgDiv);
       container.scrollTop = container.scrollHeight;
+    }
+
+    function getUserCsrfToken() {
+      const m = document.querySelector('meta[name="csrf-token"]');
+      return m ? m.getAttribute('content') : '';
     }
 
     function sendChatMessage() {
@@ -980,7 +985,8 @@
       fetch('/api/chat', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json'
+          'Content-Type': 'application/json',
+          'X-CSRFToken': getUserCsrfToken()
         },
         body: JSON.stringify({ message: message })
       })
@@ -1013,7 +1019,11 @@
       
       const entry = document.createElement('div');
       entry.className = colorClass;
-      entry.innerHTML = `<span class="text-on-surface-variant/40">[${timestamp}]</span> &gt; ${msg}`;
+      const tsSpan = document.createElement('span');
+      tsSpan.className = 'text-on-surface-variant/40';
+      tsSpan.textContent = `[${timestamp}]`;
+      entry.appendChild(tsSpan);
+      entry.appendChild(document.createTextNode(` > ${msg}`));
       consoleEl.appendChild(entry);
       consoleEl.scrollTop = consoleEl.scrollHeight;
     }
@@ -1057,7 +1067,8 @@
       fetch('/api/simulate', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json'
+          'Content-Type': 'application/json',
+          'X-CSRFToken': getUserCsrfToken()
         },
         body: JSON.stringify({
           threat_type: vector,

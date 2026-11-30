@@ -1,358 +1,193 @@
-# 🛡️ PhishGuard-ML
+# PhishGuard — AI-Powered Phishing Detection Platform
 
-**AI-Powered Phishing Detection Platform** — detect phishing URLs, emails, and QR codes in real time using Machine Learning, threat intelligence, and a multi-agent response system.
+A full-stack Flask web application and REST API for detecting phishing URLs using a unified scikit-learn ML pipeline, 16 lexical heuristic risk rules, `.eml` email link extraction, QR payload scanning, SQLite persistence, and a Chrome Manifest V3 extension.
 
-> 🚀 Built with Flask · scikit-learn · Celery · a Chrome Manifest V3 extension, and GenAI-powered risk explanation.
-
----
-
-## 📌 Table of Contents
-
-- [Overview](#-overview)
-- [Key Features](#-key-features)
-- [Architecture](#-architecture)
-- [Tech Stack](#-tech-stack)
-- [Project Structure](#-project-structure)
-- [Installation](#-installation)
-- [Configuration](#-configuration)
-- [Usage](#-usage)
-- [Browser Extension](#-browser-extension)
-- [Training a New Model](#-training-a-new-model)
-- [Research / Conference Output](#-research--conference-output)
-- [Roadmap](#-roadmap)
-- [Contributing](#-contributing)
-- [License](#-license)
-- [Author](#-author)
+- **Live Demo:** https://phishguard-ml-ai-powered-phishing.onrender.com/
+- **Repository:** https://github.com/keybouzair/PhishGuard-ML-AI-Powered-Phishing-Detection-Platform
 
 ---
 
-## 🧠 Overview
+## Project Overview
 
-**PhishGuard-ML** is a full-stack cybersecurity platform that classifies URLs as **phishing** or **legitimate** and provides deeper analysis for emails, QR codes, and visual content.
+PhishGuard evaluates URLs in real time and returns `Safe` / `Unsafe` verdicts, confidence probabilities, and detailed risk breakdowns via a Jinja2 web dashboard, REST API, and Chrome Manifest V3 extension.
 
-The core classifier is a `RandomForest` model trained on 30+ hand-crafted URL features (length, HTTPS, special characters, subdomain depth, IP literals, brand impersonation signals, etc.). At runtime, predictions are enriched with:
+At startup, `InferenceEngine` (`ml/inference_engine.py`) loads `model/phishing_pipeline.joblib` after verifying its SHA-256 digest against `model/MODEL_MANIFEST.json`, falling back gracefully to regex heuristics only if model artifacts are missing.
 
-- Threat-intelligence lookups (VirusTotal, Google Safe Browsing, AbuseIPDB)
-- GenAI-based natural-language risk explanations
-- Behavioral anomaly detection on user activity
-- Autonomous threat-hunting agents that surface risky domains
-- An orchestrated response workflow (notify, block, log)
+## Problem Statement
 
-A Chrome extension brings the same detection engine to the user's browser, scanning every page they visit.
+Phishing campaigns distribute deceptive links across web pages, `.eml` email attachments, and QR codes ("quishing"). Users and small security teams need a lightweight platform that can:
+1. Score URLs quickly using deterministic lexical ML features and heuristic rules without exposing the server to SSRF.
+2. Extract and scan URLs embedded inside `.eml` files and QR-encoded images/PDFs.
+3. Track scan history, blocklists, user feedback, and audit logs in one interface.
+
+## Key Features
+
+- **Unified ML URL Classifier (`ml/feature_pipeline.py`, `ml/inference_engine.py`):** Extracts **18 zero-network lexical URL features** shared between training and inference, backed by a `HistGradientBoostingClassifier` pipeline (`94.60%` test accuracy, `0.9871` ROC-AUC).
+- **16-Rule Lexical Risk Analyzer (`app.py`):** Explains specific suspicious indicators (IP literals, brand keywords, URL shorteners, `@` manipulation, encoded chars, long subdomains).
+- **Email (`.eml`) Intelligence Parser (`services/email_parser.py`):** Parses uploaded `.eml` files (up to 5 MB, recursion-capped), flags urgency phrases, extracts URLs, and scans each URL via `/scan_email`.
+- **QR Code Scanner (`services/qr_scanner.py`):** Extracts HTTP(S) URLs from QR images/PDFs via `/scan_qr` *(requires `opencv-python`, `pyzbar`, and `PyMuPDF` installed)*.
+- **Optional Enrichment & AI Features:** Threat intelligence lookups (VirusTotal, Google Safe Browsing, URLhaus, PhishTank in `threat_intelligence.py`), optional Playwright + Gemini Vision scanning (`services/visual_analysis.py`), security chat (`/api/chat`), and phishing simulator (`/api/simulate`).
+- **Security Hardening:** Server-side Firebase JWT verification (`/google_login`), SSRF private/loopback IP blocking (`core/url_safety.py`), Playwright redirect/subresource route guarding, CSRF protection with `X-CSRFToken`, `ProxyFix`-aware SQLite sliding-window rate limiting (`security.py`), PBKDF2/scrypt password hashing (`database.py`), and SHA-256 model integrity checks.
+- **OpenAPI / Swagger Documentation:** Interactive docs at `/api/docs`, `/api/redoc`, and `/api/openapi.json` (when `flask-swagger-ui` is installed).
+- **Chrome Extension (Manifest V3):** Popup, context-menu background worker, and content script aligned with `/api/check` on port `5001` (`browser_extension/`).
 
 ---
 
-## ✨ Key Features
+## Technology Stack
 
-| Module | What it does |
+- **Backend:** Python 3.10+, Flask 3, Flask-WTF (CSRF), Werkzeug (`ProxyFix`), Gunicorn
+- **Machine Learning:** scikit-learn (`HistGradientBoostingClassifier`, `Pipeline`, `StratifiedKFold`, `StratifiedGroupKFold`), pandas, NumPy, joblib
+- **Frontend:** Jinja2 HTML templates, Tailwind CSS, vanilla JavaScript, Chrome Extension (Manifest V3)
+- **Database & Caching:** SQLite (`sqlite3` with WAL mode & indexes); LRU in-memory cache (`CacheService`) with optional Redis backend
+- **Testing & Deployment:** `pytest`, Render (`render.yaml`)
+
+---
+
+## Architecture Diagram
+
+```text
+  [ Web UI (Jinja2) ]       [ Chrome Extension (MV3) ]
+           │                               │
+           └───────────────┬───────────────┘
+                           ▼
+        ┌─────────────────────────────────────┐
+        │   Flask App + ProxyFix (app.py)     │
+        │  Auth · CSRF · Rate Limit · CORS    │
+        └──────┬───────────────┬──────────────┘
+               │               │
+               ▼               ▼
+   ┌───────────────────┐  ┌─────────────────────────────┐
+   │  InferenceEngine  │  │  Domain & Scanning Services │
+   │ phishing_pipeline │  │  • email_parser.py          │
+   │ .joblib (SHA-256) │  │  • qr_scanner.py            │
+   │ + 16 regex rules  │  │  • enrichment_service.py    │
+   └─────────┬─────────┘  │  • threat_intelligence.py   │
+             │            │  • cache_service.py         │
+             │            └──────────────┬──────────────┘
+             └─────────────┬─────────────┘
+                           ▼
+               ┌───────────────────────┐
+               │ SQLite (database.py)  │
+               │ users · url_checks ·  │
+               │ blocklist · feedback  │
+               └───────────────────────┘
+```
+
+---
+
+## Machine Learning Pipeline
+
+- **Dataset (`dataset/raw_data.csv`):** `253,098` labeled URLs (`129,420` legitimate / `51.13%`, `123,678` phishing / `48.87%`, `0` nulls). Deduplicated to `253,054` unique normalized `http`/`https` URLs (`202,443` train / `50,611` test).
+- **Feature Engineering (`ml/feature_pipeline.py`):** 18 purely lexical features (`URL_Length`, `Host_Length`, `Path_Length`, `Query_Length`, `URL_Depth`, `TinyURL`, `Prefix/Suffix`, `No_Of_Dots`, `Subdomain_Count`, `Sensitive_Words`, `Is_HTTPS`, `Suspicious_TLD`, `Has_IP`, `Has_At_Symbol`, `Has_Punycode`, `Digit_Ratio`, `Special_Char_Ratio`, `URL_Entropy`).
+- **Model & Leak-Free Evaluation (`train.py`):**
+  - `Pipeline([("clf", HistGradientBoostingClassifier(max_iter=250, max_depth=10, learning_rate=0.08, min_samples_leaf=30, l2_regularization=1.0))])`
+  - Evaluated with both 5-fold `StratifiedKFold` and 5-fold `StratifiedGroupKFold` (grouped by hostname) on `X_train`.
+  - Decision threshold (`0.460`) tuned strictly on out-of-fold training probabilities (`X_train`), then evaluated once on held-out `X_test`.
+  - Saved as a single `377 KB` artifact (`model/phishing_pipeline.joblib`) with SHA-256 digest in `model/MODEL_MANIFEST.json`.
+
+### Model Evaluation Results (Verified from `model/training_report.json`)
+
+| Metric | Value |
 |---|---|
-| 🔍 **URL Classifier** | Real-time phishing/legit prediction with confidence score |
-| 🧠 **LLM Risk Engine** | Plain-English explanation of *why* a URL is risky |
-| 📧 **Email Parser** | Inspects email headers + body for phishing indicators |
-| 📱 **QR Scanner** | Detects malicious QR payloads |
-| 🖼️ **Visual Analysis** | Screenshot/logo similarity to known brand abuse |
-| 🎭 **Deepfake Detector** | Flags suspect media artifacts |
-| 👤 **User Behavior Model** | Anomaly detection on per-user activity |
-| 🛰️ **Threat Intel Enrichment** | VirusTotal / Google Safe Browsing / AbuseIPDB |
-| 🤖 **Threat Hunter Agent** | Autonomous discovery of risky domains |
-| 🎼 **Response Orchestrator** | Coordinates multi-step incident response |
-| 🧩 **Chrome Extension** | Manifest V3 — scans every URL in real time |
-| 🔐 **Auth & Security** | Argon2 hashing, rate limiting, CSRF, session hardening |
-| 📊 **Admin Dashboard** | Analytics, scan history, user management |
-| 🧵 **Async Pipeline** | Celery workers for non-blocking enrichment |
+| **Test Accuracy** (`50,611` held-out URLs) | **94.60%** (`0.9460`) |
+| **Test ROC-AUC** | **0.9871** |
+| **Test PR-AUC** | **0.9889** |
+| **5-Fold Stratified CV ROC-AUC** (Train) | **0.9868** |
+| **5-Fold Group-by-Host CV ROC-AUC** (Unseen Domains) | **0.9712** |
+| **Phishing Precision / Recall / F1** (Threshold `0.460`) | **0.9666** / **0.9212** / **0.9434** |
+| **Legitimate Precision / Recall / F1** | **0.9279** / **0.9696** / **0.9483** |
 
 ---
 
-## 🏗️ Architecture
+## Installation Instructions
 
-```
-                ┌────────────────────────────┐
-                │   Chrome Extension (MV3)   │
-                │  popup + content script    │
-                └─────────────┬──────────────┘
-                              │ HTTP
-                              ▼
-   ┌──────────────────────────────────────────────────────────┐
-   │                  Flask Web App  (app.py)                 │
-   │  Routes · Auth · Dashboards · API · Rate-limit           │
-   └──────┬──────────────────┬──────────────────┬─────────────┘
-          │                  │                  │
-          ▼                  ▼                  ▼
-   ┌──────────────┐  ┌────────────────┐  ┌────────────────────┐
-   │  ML Engine   │  │   Services     │  │  Multi-Agent Core  │
-   │  (sklearn)   │  │  LLM · QR ·    │  │  threat_hunter ·   │
-   │  RF + PCA    │  │  Visual · etc. │  │  response_orchestr.│
-   └──────┬───────┘  └────────┬───────┘  └─────────┬──────────┘
-          │                   │                    │
-          └───────────────────┴────────────────────┘
-                              │
-                              ▼
-                  ┌──────────────────────┐
-                  │  Celery Workers +    │
-                  │  Threat-Intel Cache  │
-                  └──────────┬───────────┘
-                             ▼
-                  ┌──────────────────────┐
-                  │  SQLite / PostgreSQL │
-                  └──────────────────────┘
-```
-
----
-
-## 🧪 Tech Stack
-
-- **Language:** Python 3.10+
-- **Web:** Flask 3, Flask-Session, Jinja2
-- **ML / DS:** scikit-learn, NumPy, pandas, joblib, PCA
-- **Async:** Celery + Redis (optional)
-- **Security:** Argon2, pyotp, cryptography, rate limiting
-- **Threat Intel:** VirusTotal, Google Safe Browsing, AbuseIPDB, WHOIS, DNS
-- **LLM (optional):** OpenAI / Anthropic (or any provider behind `services/llm_risk_engine.py`)
-- **Browser:** Chrome Manifest V3 (vanilla JS)
-- **DB:** SQLite (default) — drop-in PostgreSQL supported via `DATABASE_PATH`
-- **Email:** secure-smtplib
-- **Visual:** Pillow, OpenCV (deepfake + logo similarity)
-
----
-
-## 📂 Project Structure
-
-```
-project4th/
-├── app.py                      # Main Flask app (canonical)
-├── app_advanced.py             # Legacy / advanced mode
-├── app_ultimate.py             # Legacy / ultimate mode (delegates to app.py)
-├── main.py                     # CLI entry — predict URL
-├── simple_classifier.py        # RandomForest classifier wrapper
-├── featureExtractor.py         # URL → feature frame
-├── database.py                 # SQLite persistence
-├── security.py                 # Auth, hashing, rate limit
-├── config.py                   # Centralized config (env-driven)
-│
-├── ml/                         # ML pipeline
-│   ├── feature_pipeline.py
-│   └── inference_engine.py
-│
-├── services/                   # Domain services
-│   ├── cache_service.py
-│   ├── enrichment_service.py
-│   ├── email_parser.py
-│   ├── qr_scanner.py
-│   ├── visual_analysis.py
-│   ├── deepfake_detector.py
-│   ├── user_behavior_model.py
-│   └── llm_risk_engine.py
-│
-├── agents/                     # Autonomous agents
-│   ├── threat_hunter.py
-│   └── response_orchestrator.py
-│
-├── workers/                    # Celery async tasks
-│   ├── celery_app.py
-│   └── tasks/enrich_url.py
-│
-├── routers/                    # Flask blueprints
-│   ├── advanced_api.py
-│   └── advanced_features_api.py
-│
-├── browser_extension/          # Chrome MV3 extension
-│   ├── manifest.json
-│   ├── background.js
-│   ├── content.js
-│   ├── popup.html / popup.js
-│
-├── templates/                  # Jinja2 templates
-├── data/                       # SQL schema, migrations
-├── dataset/                    # Training dataset
-├── model/                      # Trained models (gitignored)
-├── logs/                       # App logs (gitignored)
-├── tmp/                        # Transient artifacts (gitignored)
-│
-├── requirements.txt            # Pinned dependencies
-├── .env.example                # Environment template
-├── .gitignore
-└── README.md
-```
-
----
-
-## ⚙️ Installation
-
-### 1. Clone
-
+### 1. Clone & set up environment
 ```bash
 git clone https://github.com/keybouzair/PhishGuard-ML-AI-Powered-Phishing-Detection-Platform.git
 cd PhishGuard-ML-AI-Powered-Phishing-Detection-Platform
-```
-
-### 2. Create a virtual environment
-
-```bash
 python3 -m venv .venv
-source .venv/bin/activate     # macOS / Linux
-# .venv\Scripts\activate      # Windows
-```
-
-### 3. Install dependencies
-
-```bash
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-### 4. Configure environment
-
+### 2. Configure environment variables
+`app.py` requires a `SECRET_KEY` of **at least 32 characters**.
 ```bash
 cp .env.example .env
-# then edit .env with your real keys (SECRET_KEY, API keys, etc.)
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+# Paste output into .env as SECRET_KEY=...
 ```
 
-### 5. Run
-
-```bash
-python app.py
-```
-
-Open <http://127.0.0.1:5000>.
-
----
-
-## 🔐 Configuration
-
-All configuration is read from environment variables (see `.env.example`):
-
-| Variable | Purpose | Required |
-|---|---|---|
-| `SECRET_KEY` | Flask session signing | ✅ |
-| `DATABASE_PATH` | SQLite path | ⬜ (default: `phishing_detection.db`) |
-| `MODEL_PATH` | Trained model path | ⬜ |
-| `CONFIDENCE_THRESHOLD` | Decision boundary (0–1) | ⬜ (default `0.7`) |
-| `VIRUSTOTAL_API_KEY` | Threat intel lookup | ⬜ |
-| `GOOGLE_SAFE_BROWSING_API_KEY` | GSB lookup | ⬜ |
-| `ABUSEIPDB_API_KEY` | IP reputation | ⬜ |
-| `SMTP_USERNAME` / `SMTP_PASSWORD` | Outgoing mail | ⬜ |
-| `OPENAI_API_KEY` | LLM risk explanation | ⬜ |
-
-> 🛡️ `.env` is **gitignored** — never commit real keys.
-
----
-
-## 🚀 Usage
-
-### Web UI
-
-```bash
-python app.py
-# → http://127.0.0.1:5000
-```
-
-### CLI
-
-```bash
-python main.py
-# Enter a URL when prompted. Output: prediction_label + score
-```
-
-### Programmatic
-
-```python
-from main import predict
-
-result = predict("http://secure-paypa1-login.example.com/verify")
-print(result)
-# {'prediction_label': 1, 'prediction_score': 0.92, 'reason': '...'}
-```
-
-### REST API
-
-```bash
-curl -X POST http://127.0.0.1:5000/api/predict \
-     -H "Content-Type: application/json" \
-     -d '{"url":"http://example-login-verify.xyz"}'
-```
-
-See `api_docs.py` and the `routers/` blueprints for the full surface.
-
----
-
-## 🧩 Browser Extension
-
-1. Open `chrome://extensions/`
-2. Enable **Developer mode** (top right)
-3. Click **Load unpacked** → select the `browser_extension/` folder
-4. The icon ⚡ appears — click it to scan the current page's URL
-
-The extension expects the Flask backend to be running on `http://localhost:5000` (configurable in `background.js`).
-
----
-
-## 🏋️ Training a New Model
-
+### 3. Train the model artifact
 ```bash
 python train.py
+# Generates model/phishing_pipeline.joblib, training_report.json, feature_importance.json, MODEL_MANIFEST.json
 ```
 
-Artifacts (gitignored) are written to `model/`:
-
-- `phishingdetection.pkl` — main classifier
-- `simple_model.pkl` / `simple_scaler.pkl` — lightweight variant
-- `pca_model.pkl` — dimensionality reduction
-- `text_phishing_model.pkl` — email/text model
-- `training_report.json` — metrics summary ✅ (kept in repo)
+### 4. Run tests & start the server
+```bash
+pytest -v
+python app.py
+# Server runs on http://0.0.0.0:5001
+```
 
 ---
 
-## 📚 Research / Conference Output
+## API Documentation
 
-This project includes a reproducible **IEEE-style ML pipeline** for academic presentation:
+Interactive OpenAPI specs are available at `/api/docs`, `/api/redoc`, and `/api/openapi.json`.
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `GET` | `/health` | Public | Liveness probe (`200 OK`) |
+| `POST` | `/api/check` (or `/check-url`) | Public (120 req/min) | Predict phishing risk for `{"url": "..."}` |
+| `POST` | `/feedback` | Public (10 req/min) | Record user label feedback (`url`, `predicted_label`, `user_label`) |
+| `GET` | `/api/blocklist` | Authenticated session | List blocklisted URLs |
+| `POST` | `/api/blocklist/add`, `/api/blocklist/remove` | Admin + CSRF | Manage blocklist |
+| `GET` / `POST` | `/api/users`, `/api/users/add`, `/api/users/update`, `/api/users/delete` | Admin + CSRF | User CRUD management |
+| `GET` | `/api/stats`, `/api/history`, `/api/activity` | Session / Admin | Usage stats, scan history, audit logs |
+| `POST` | `/scan_email`, `/scan_qr` | User session | Upload `.eml` or QR image/PDF for URL scanning |
+| `POST` | `/api/chat`, `/api/simulate` | User session + CSRF | Security assistant and phishing simulator |
 
 ```bash
-python ml_pipeline_ieee.py
-```
-
-And an auto-generated conference deck:
-
-```bash
-python create_conference_ppt.py
-# → ppt_with_image.pptx
+curl -X POST http://127.0.0.1:5001/api/check \
+  -H "Content-Type: application/json" \
+  -d '{"url": "http://example-login-verify.xyz"}'
 ```
 
 ---
 
-## 🛣️ Roadmap
+## Screenshots
 
-- [ ] Replace SQLite with PostgreSQL + Alembic migrations
-- [ ] Docker + docker-compose (Flask + Celery + Redis)
-- [ ] CI/CD (GitHub Actions: lint, test, build extension)
-- [ ] Real-time WebSocket alerts to admin dashboard
-- [ ] Federated retraining with user feedback
-- [ ] Mobile companion app (React Native)
-- [ ] Graph-RAG over threat intel feeds
+| Landing Page | User Dashboard | Admin Dashboard |
+|---|---|---|
+| `![Landing Page](docs/screenshots/landing.png)` | `![User Dashboard](docs/screenshots/user_dashboard.png)` | `![Admin Dashboard](docs/screenshots/admin_dashboard.png)` |
 
 ---
 
-## 🤝 Contributing
+## Deployment Instructions (Render)
 
-Contributions are welcome!
-
-1. Fork the repo
-2. Create a feature branch: `git checkout -b feat/amazing-thing`
-3. Commit: `git commit -m "feat: add amazing thing"`
-4. Push: `git push origin feat/amazing-thing`
-5. Open a Pull Request
-
-Please follow conventional commits and add tests where applicable.
+Deployment is defined in [render.yaml](./render.yaml):
+- **Build Command:** `pip install --upgrade pip && pip install -r requirements.txt && python train.py`
+- **Start Command:** `gunicorn -w 1 --threads 4 --preload --timeout 60 -b 0.0.0.0:$PORT app:app`
+- **Health Check:** `/health`
+- **Required Env Vars:** `SECRET_KEY` (auto-generated in `render.yaml`), `FLASK_ENV=production`, plus optional `FIREBASE_PROJECT_ID`, `ADMIN_EMAILS`, `ALLOWED_ORIGINS`, `GEMINI_API_KEY`.
 
 ---
 
-## 📄 License
+## Future Improvements
 
-This project is licensed under the **MIT License** — see the [`LICENSE`](./LICENSE) file for details.
+- Migrate runtime storage from SQLite to managed PostgreSQL (implementing [data/sql/schema.sql](./data/sql/schema.sql)) with Alembic migrations for persistent multi-worker deployments on Render.
+- Add GitHub Actions CI running `pytest` and `flake8` on every push.
+- Support optional Redis-backed rate limiting and async Celery enrichment workers with client polling.
 
 ---
 
-## ✍️ Author
+## License
 
-**Uzair Khan** — [@keybouzair](https://github.com/keybouzair)
+MIT License — see [LICENSE](./LICENSE).
 
-> If this project helped you, please ⭐ the repo — it means a lot!
+## Author
+
+**Mohd Uzair** — Computer Science Graduate ([@keybouzair](https://github.com/keybouzair))

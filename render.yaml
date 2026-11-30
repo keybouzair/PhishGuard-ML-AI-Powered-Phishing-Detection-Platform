@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: phishguard-ml
+    runtime: python
+    plan: free
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt && python train.py
+    startCommand: gunicorn -w 1 --threads 4 --preload --timeout 60 -b 0.0.0.0:$PORT app:app
+    healthCheckPath: /health
+    envVars:
+      - key: FLASK_ENV
+        value: production
+      - key: FLASK_DEBUG
+        value: "False"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: MODEL_PATH
+        value: model/phishing_pipeline.joblib
+      - key: ENABLE_DEEP_SCAN
+        value: "false"
+      - key: PYTHON_VERSION
+        value: 3.11.9

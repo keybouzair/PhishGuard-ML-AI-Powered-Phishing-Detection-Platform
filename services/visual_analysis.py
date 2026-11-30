@@ -10,10 +10,7 @@ import os
 import time
 import json
 import uuid
-import socket
-import ipaddress
 import logging
-from urllib.parse import urlparse
 from typing import Dict, Any, Optional
 
 try:
@@ -24,49 +21,10 @@ except ImportError:
     )
     async_playwright = None
 
+from core.url_safety import is_safe_target as _is_safe_target
+
 # Configure security logger
 logger = logging.getLogger("security")
-
-
-# ---------- A-05: SSRF protection ----------
-
-def _is_safe_target(url: str) -> bool:
-    """Validate that a URL resolves to a publicly routable host.
-
-    Blocks private, loopback, link-local, reserved, and multicast addresses.
-    Also rejects non-http(s) schemes (e.g. file://, ftp://).
-    """
-    try:
-        parsed = urlparse(url)
-        if parsed.scheme not in ('http', 'https'):
-            logger.warning("SSRF check: rejected scheme %r", parsed.scheme)
-            return False
-
-        hostname = parsed.hostname
-        if not hostname:
-            return False
-
-        # Resolve the hostname to IP addresses
-        for family, _, _, _, sockaddr in socket.getaddrinfo(hostname, None):
-            ip = ipaddress.ip_address(sockaddr[0])
-            if (
-                ip.is_private
-                or ip.is_loopback
-                or ip.is_link_local
-                or ip.is_reserved
-                or ip.is_multicast
-                or ip.is_unspecified
-            ):
-                logger.warning(
-                    "SSRF check: rejected %s -> %s (private/reserved)",
-                    hostname, ip,
-                )
-                return False
-
-        return True
-    except Exception as e:
-        logger.error("SSRF check: error resolving %r: %s", url, e)
-        return False
 
 
 class VisualAnalysisService:
@@ -120,7 +78,16 @@ class VisualAnalysisService:
                 )
                 
                 page = await context.new_page()
-                
+
+                async def _guard_route(route):
+                    if not _is_safe_target(route.request.url):
+                        logger.warning("Playwright blocked unsafe redirect/subresource: %s", route.request.url)
+                        await route.abort()
+                    else:
+                        await route.continue_()
+
+                await page.route("**/*", _guard_route)
+
                 # Navigate to the URL with a strict timeout
                 try:
                     await page.goto(url, wait_until="networkidle", timeout=15000)
@@ -163,7 +130,7 @@ class VisualAnalysisService:
                 with open(image_path, "rb") as image_file:
                     encoded_image = base64.b64encode(image_file.read()).decode('utf-8')
                 
-                api_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={gemini_key}"
+                api_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent"
                 
                 prompt = (
                     f"Analyze this screenshot of a webpage. Does it look like a login interface or landing page for a major brand "
@@ -196,13 +163,17 @@ class VisualAnalysisService:
                     }
                 }
                 
-                headers = {"Content-Type": "application/json"}
+                headers = {
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": gemini_key,
+                }
                 response = requests.post(api_url, json=payload, headers=headers, timeout=25)
                 
                 if response.status_code == 200:
                     resp_data = response.json()
+                    text_response = ""
                     try:
-                        text_response = resp_data["contents"][0]["parts"][0]["text"].strip()
+                        text_response = resp_data["candidates"][0]["content"]["parts"][0]["text"].strip()
                         if "```json" in text_response:
                             text_response = text_response.split("```json")[1].split("```")[0].strip()
                         elif "```" in text_response:

@@ -1,0 +1,20 @@
+{
+  "Is_HTTPS": 0.169863,
+  "Path_Length": 0.060938,
+  "Subdomain_Count": 0.050904,
+  "Host_Length": 0.030461,
+  "URL_Entropy": 0.024233,
+  "Digit_Ratio": 0.014438,
+  "Special_Char_Ratio": 0.01348,
+  "URL_Length": 0.00784,
+  "URL_Depth": 0.005684,
+  "No_Of_Dots": 0.005185,
+  "Sensitive_Words": 0.004547,
+  "Query_Length": 0.004005,
+  "Suspicious_TLD": 0.002623,
+  "TinyURL": 0.001881,
+  "Prefix/Suffix": 0.001063,
+  "Has_Punycode": 5e-06,
+  "Has_IP": 1e-06,
+  "Has_At_Symbol": -6e-06
+}

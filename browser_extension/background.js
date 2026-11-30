@@ -1,6 +1,11 @@
 // Phishing Detector Browser Extension - Background Service Worker
 
-const API_BASE_URL = 'http://localhost:5000';
+const DEFAULT_API_BASE_URL = 'http://localhost:5001';
+
+async function getApiBaseUrl() {
+    const config = await chrome.storage.sync.get(['apiBaseUrl']);
+    return (config.apiBaseUrl || DEFAULT_API_BASE_URL).replace(/\/+$/, '');
+}
 
 // Context menu setup
 chrome.runtime.onInstalled.addListener(() => {
@@ -96,7 +101,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 // Check URL against API
 async function checkUrl(url) {
     try {
-        const response = await fetch(`${API_BASE_URL}/api/check_url`, {
+        const apiBaseUrl = await getApiBaseUrl();
+        const response = await fetch(`${apiBaseUrl}/api/check`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json'
@@ -108,13 +114,16 @@ async function checkUrl(url) {
             throw new Error('API request failed');
         }
         
-        const result = await response.json();
+        const payload = await response.json();
+        const result = payload.data || payload;
+        const isPhishing = result.prediction_label === 'Unsafe' || Boolean(result.is_phishing);
+        result.is_phishing = isPhishing;
         
         // Update stats
         const storage = await chrome.storage.local.get(['stats']);
         const stats = storage.stats || { total: 0, safe: 0, blocked: 0 };
         stats.total++;
-        if (result.is_phishing) {
+        if (isPhishing) {
             stats.blocked++;
         } else {
             stats.safe++;

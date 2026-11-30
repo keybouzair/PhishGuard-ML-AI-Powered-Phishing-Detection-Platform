@@ -1,6 +1,10 @@
 from flask import Flask, request, render_template, redirect, url_for, session, flash, jsonify
-from flask_session import Session
+try:
+    from flask_session import Session
+except ImportError:
+    Session = None
 from flask_wtf.csrf import CSRFProtect
+from werkzeug.middleware.proxy_fix import ProxyFix
 import os
 import shutil
 import html
@@ -96,15 +100,12 @@ def _parse_csv_env(name: str, default: str = "") -> set[str]:
 
 _ALLOWED_ORIGINS = _parse_csv_env(
     'ALLOWED_ORIGINS',
-    'http://localhost:3000,http://localhost:5173,http://localhost:8080'
+    'http://localhost:3000,http://localhost:5001,http://127.0.0.1:5001'
 )
 
 _ALLOWED_ORIGIN_PATTERNS = [
     re.compile(pattern.strip())
-    for pattern in os.environ.get(
-        'ALLOWED_ORIGIN_REGEXES',
-        r'^https://.*\.vercel\.app$'
-    ).split(',')
+    for pattern in os.environ.get('ALLOWED_ORIGIN_REGEXES', '').split(',')
     if pattern.strip()
 ]
 
@@ -143,7 +144,7 @@ def _sanitize_log_value(value: str, max_len: int = 500) -> str:
     return value[:max_len]
 
 def _load_model_accuracy():
-    """K-06: Read accuracy from training_report.json when available."""
+    """Read URL model accuracy from training_report.json when available."""
     try:
         path = os.path.join('model', 'training_report.json')
         if not os.path.exists(path):
@@ -151,11 +152,9 @@ def _load_model_accuracy():
         with open(path, 'r') as f:
             data = json.load(f)
         url_acc = (data.get('url_model') or {}).get('accuracy')
-        text_acc = (data.get('text_model') or {}).get('accuracy')
-        candidates = [a for a in (url_acc, text_acc) if isinstance(a, (int, float))]
-        if not candidates:
-            return None
-        return round(max(candidates) * 100, 1)
+        if isinstance(url_acc, (int, float)):
+            return round(url_acc * 100, 1)
+        return None
     except Exception:
         return None
 
@@ -328,9 +327,12 @@ def validate_and_normalize_url(url):
     if len(normalized) > 2048:
         return False, None, "URL is too long"
 
-    # C-32: Reject dangerous schemes before any normalisation
+    # C-32: Reject dangerous or non-http(s) schemes before any normalisation
     if normalized.lower().startswith(_BLOCKED_SCHEMES):
         return False, None, "URL scheme not allowed"
+
+    if "://" in normalized and not normalized.lower().startswith(("http://", "https://")):
+        return False, None, "Only http and https URLs are supported"
 
     if not normalized.startswith(("http://", "https://")):
         normalized = f"https://{normalized}"
@@ -523,7 +525,7 @@ def enrich_with_ai_soc_metrics(url, prediction_score, extra_metrics):
     return extra_metrics
 
 
-def predict(url, username='anonymous'):
+def predict(url, username='anonymous', deep=False):
     """Predict the phishing risk of the given URL with detailed analysis."""
     valid, normalized_url, error = validate_and_normalize_url(url)
     if not valid:
@@ -531,6 +533,7 @@ def predict(url, username='anonymous'):
 
     url = normalized_url
     safe_url = _sanitize_log_value(url)  # C-27: sanitize for logging
+    deep_enabled = deep or os.environ.get('ENABLE_DEEP_SCAN', 'false').lower() == 'true'
 
     # C-06: Trusted domains get a lower risk score, but we always run analysis
     trusted = is_trusted_domain(url)
@@ -574,7 +577,6 @@ def predict(url, username='anonymous'):
         prediction_score = min(risk_analysis['risk_score'] + 20, 100) if is_suspicious else max(100 - risk_analysis['risk_score'], 10)
 
         db.save_url_check(username, url, prediction_label_text, prediction_score, 1 if is_suspicious else 0)
-        # B-05: Do NOT auto-add to blocklist; flag for admin review instead
 
         try:
             db.log_activity(username, 'URL Check', f'{safe_url} - {prediction_label_text}', request.remote_addr if request else '')
@@ -582,7 +584,8 @@ def predict(url, username='anonymous'):
             pass
 
         extra_metrics = get_extra_domain_metrics(url)
-        extra_metrics = enrich_with_ai_soc_metrics(url, prediction_score, extra_metrics)
+        if deep_enabled:
+            extra_metrics = enrich_with_ai_soc_metrics(url, prediction_score, extra_metrics)
 
         return {
             'url': url,
@@ -601,8 +604,6 @@ def predict(url, username='anonymous'):
         # Save to database
         db.save_url_check(username, url, prediction_label_text, prediction_score, is_phishing)
 
-        # B-05: Do NOT auto-add to blocklist; flag for admin review instead
-
         # Log activity (C-27: sanitized URL)
         try:
             db.log_activity(username, 'URL Check', f'{safe_url} - {prediction_label_text}', request.remote_addr if request else '')
@@ -610,7 +611,8 @@ def predict(url, username='anonymous'):
             pass
 
         extra_metrics = get_extra_domain_metrics(url)
-        extra_metrics = enrich_with_ai_soc_metrics(url, prediction_score, extra_metrics)
+        if deep_enabled:
+            extra_metrics = enrich_with_ai_soc_metrics(url, prediction_score, extra_metrics)
 
         return {
             'url': url,
@@ -630,7 +632,8 @@ def predict(url, username='anonymous'):
         db.save_url_check(username, url, prediction_label_text, prediction_score, 1 if is_suspicious else 0)
 
         extra_metrics = get_extra_domain_metrics(url)
-        extra_metrics = enrich_with_ai_soc_metrics(url, prediction_score, extra_metrics)
+        if deep_enabled:
+            extra_metrics = enrich_with_ai_soc_metrics(url, prediction_score, extra_metrics)
 
         return {
             'url': url,
@@ -643,6 +646,7 @@ def predict(url, username='anonymous'):
 
 
 app = Flask(__name__)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 csrf = CSRFProtect(app)
 
 # A-01: Reject startup when SECRET_KEY is missing or weak
@@ -671,16 +675,15 @@ app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SECURE'] = os.environ.get('FLASK_ENV') == 'production'
 
-# Configure Flask-Session
-app.config['SESSION_TYPE'] = 'filesystem'
-if os.environ.get("VERCEL") == "1":
-    app.config['SESSION_FILE_DIR'] = '/tmp/session_files'
-else:
-    app.config['SESSION_FILE_DIR'] = 'session_files'
-app.config['SESSION_PERMANENT'] = False
-app.config['SESSION_USE_SIGNER'] = True
-app.config['SESSION_FILE_THRESHOLD'] = 100
-Session(app)
+# Configure Flask-Session only when explicitly opted-in and installed;
+# otherwise use Flask's signed cookie sessions (safe for multi-worker & ephemeral disks).
+if Session is not None and os.environ.get('SESSION_TYPE') == 'filesystem':
+    app.config['SESSION_TYPE'] = 'filesystem'
+    app.config['SESSION_FILE_DIR'] = '/tmp/session_files' if os.environ.get("VERCEL") == "1" else 'session_files'
+    app.config['SESSION_PERMANENT'] = False
+    app.config['SESSION_USE_SIGNER'] = True
+    app.config['SESSION_FILE_THRESHOLD'] = 100
+    Session(app)
 
 # Register optional advanced blueprints
 if API_DOCS_ENABLED and api_docs is not None:
@@ -771,14 +774,9 @@ def login_options():
     else:
         users_display = "0"
 
-    # K-06: Derive accuracy from training_report.json, do not hard-code 99.2%
+    # Derive accuracy from training_report.json (url_model only)
     derived_accuracy = _load_model_accuracy()
-    accuracy = derived_accuracy if derived_accuracy is not None else 95.0
-    
-    # K-06: Derive accuracy from training_report.json, do not hard-code 99.2%
-    derived_accuracy = _load_model_accuracy()
-    if derived_accuracy is not None:
-        accuracy = derived_accuracy
+    accuracy = derived_accuracy if derived_accuracy is not None else 94.6
 
     return render_template("landing_page_v2.html",
                           urls_analyzed=urls_display,
@@ -792,8 +790,8 @@ def login_options():
 @rate_limit(max_requests=5, window_seconds=60)  # B-04: rate-limit login
 def admin_login():
     if request.method == "POST":
-        username = request.form['username']
-        password = request.form['password']
+        username = request.form.get('username', '').strip()
+        password = request.form.get('password', '')
         try:
             user = db.validate_user(username, password)
         except ValueError:
@@ -812,8 +810,8 @@ def admin_login():
 @rate_limit(max_requests=5, window_seconds=60)  # B-04: rate-limit login
 def user_login():
     if request.method == "POST":
-        username = request.form['username']
-        password = request.form['password']
+        username = request.form.get('username', '').strip()
+        password = request.form.get('password', '')
         try:
             user = db.validate_user(username, password)
         except ValueError:
@@ -837,117 +835,97 @@ def logout():
     return redirect(url_for('login_options'))
 
 
+def _verify_firebase_id_token(raw_token: str) -> dict:
+    """Verify Firebase ID token signature, expiry, issuer, and audience server-side."""
+    project_id = os.environ.get("FIREBASE_PROJECT_ID", "").strip()
+    if not project_id:
+        raise RuntimeError("FIREBASE_PROJECT_ID is not configured")
+    from google.oauth2 import id_token as google_id_token
+    from google.auth.transport import requests as google_requests
+    return google_id_token.verify_firebase_token(
+        raw_token,
+        google_requests.Request(),
+        audience=project_id,
+    )
+
+
 @app.route("/google_login", methods=["POST", "OPTIONS"])
 @csrf.exempt
 @rate_limit(max_requests=10, window_seconds=60)
 def google_login():
-    """Accept a Firebase ID token from the client, verify it, and create a session."""
-    # Handle CORS preflight requests
+    """Accept a Firebase ID token from the client, verify signature server-side, and create a session."""
     if request.method == "OPTIONS":
         response = jsonify({'ok': True})
         return _apply_cors_headers(response), 200
-    
-    import base64, json as _json
+
+    import hashlib
 
     data = request.get_json(silent=True) or {}
-    id_token = data.get('id_token', '').strip()
+    id_token = str(data.get('id_token', '')).strip()
 
     if not id_token:
         return jsonify({'success': False, 'message': 'No token provided'}), 400
 
     try:
-        # Decode the JWT payload (middle part) without signature verification.
-        # Firebase has already validated the token on the client; we just read
-        # the claims to get the user's identity.
-        parts = id_token.split('.')
-        if len(parts) != 3:
-            raise ValueError("Malformed JWT")
+        payload = _verify_firebase_id_token(id_token)
+    except RuntimeError as cfg_err:
+        logger.warning("google_login disabled: %s", cfg_err)
+        return jsonify({'success': False, 'message': 'Google login is not configured on this server'}), 503
+    except Exception as verify_err:
+        logger.warning("google_login token verification failed: %s", verify_err)
+        return jsonify({'success': False, 'message': 'Invalid or expired authentication token'}), 401
 
-        # Add padding if needed
-        payload_b64 = parts[1] + '=' * (-len(parts[1]) % 4)
-        payload = _json.loads(base64.urlsafe_b64decode(payload_b64).decode())
+    try:
+        if not payload.get('email_verified'):
+            return jsonify({'success': False, 'message': 'Verified email address required'}), 403
 
-        email = payload.get('email', '')
-        uid   = payload.get('sub', '')  # Firebase UID
+        email = str(payload.get('email', '')).strip().lower()
+        uid = str(payload.get('sub', '')).strip()
+        name = payload.get('name') or (email.split('@')[0] if email else 'user')
 
-        # 'name' may be absent for fresh email/password accounts
-        name  = payload.get('name') or payload.get('email', '').split('@')[0] or 'user'
-
-        # Determine which Firebase provider was used
         firebase_claims = payload.get('firebase', {})
         provider_id = firebase_claims.get('sign_in_provider', 'unknown')
         provider_label = {
-            'google.com':  'Google Login',
-            'password':    'Email/Password Login',
+            'google.com': 'Google Login',
+            'password': 'Email/Password Login',
         }.get(provider_id, 'Firebase Login')
 
         if not email or not uid:
             return jsonify({'success': False, 'message': 'Invalid token claims'}), 400
 
-        # Use email prefix as the username (sanitised)
-        username = re.sub(r'[^a-zA-Z0-9._-]', '_', email.split('@')[0])[:30] or 'user'
-        logger.info(f"google_login: sanitized username={username} from email={email}")
+        # Collision-free username derived from local-part + uid digest
+        local_part = re.sub(r'[^a-zA-Z0-9._-]', '_', email.split('@')[0])[:20] or 'user'
+        uid_suffix = hashlib.sha256(uid.encode()).hexdigest()[:8]
+        username = f"{local_part}_{uid_suffix}"
 
-        # Auto-provision the user in our DB if they don't exist yet
-        try:
-            existing = db.get_user(username)
-            logger.info(f"google_login: get_user({username}) returned {bool(existing)}")
-        except Exception as db_err:
-            logger.error(f"google_login: get_user failed: {db_err}", exc_info=True)
-            raise
-
-        user_role = 'admin' if email == 'gamingkeybo@gmail.com' else (existing['role'] if existing else 'user')
+        existing = db.get_user(username)
+        admin_emails = {e.lower() for e in _parse_csv_env('ADMIN_EMAILS', '')}
+        user_role = 'admin' if email in admin_emails else (existing['role'] if existing else 'user')
 
         if not existing:
-            import hashlib
-            # Create a deterministic placeholder password (user will never use it)
             placeholder_pw = hashlib.sha256(f"firebase-{uid}".encode()).hexdigest()
-            try:
-                logger.info(f"google_login: adding user {username} with email {email} and role {user_role}")
-                db.add_user(username, placeholder_pw, email=email, role=user_role, skip_validation=True)
-                logger.info(f"google_login: user {username} added successfully")
-            except Exception as add_err:
-                logger.error(f"google_login: add_user failed: {add_err}", exc_info=True)
-                raise
-        else:
-            if email == 'gamingkeybo@gmail.com' and existing['role'] != 'admin':
-                try:
-                    logger.info(f"google_login: upgrading user {username} to admin")
-                    with db.get_db() as conn:
-                        cursor = conn.cursor()
-                        cursor.execute('UPDATE users SET role = ? WHERE username = ?', ('admin', username))
-                        conn.commit()
-                    logger.info(f"google_login: user {username} upgraded to admin successfully")
-                except Exception as up_err:
-                    logger.error(f"google_login: failed to upgrade user {username} to admin: {up_err}", exc_info=True)
+            db.add_user(username, placeholder_pw, email=email, role=user_role, skip_validation=True)
+        elif email in admin_emails and existing['role'] != 'admin':
+            with db.get_db() as conn:
+                cursor = conn.cursor()
+                cursor.execute('UPDATE users SET role = ? WHERE username = ?', ('admin', username))
+                conn.commit()
 
-        # Create session
-        try:
-            session['user'] = username
-            session['role'] = user_role
-            session['firebase_uid'] = uid
-            session['display_name'] = name
-            logger.info(f"google_login: session created for {username} with role {user_role}")
-        except Exception as sess_err:
-            logger.error(f"google_login: session creation failed: {sess_err}", exc_info=True)
-            raise
+        session['user'] = username
+        session['role'] = user_role
+        session['firebase_uid'] = uid
+        session['display_name'] = name
 
         try:
-            db.log_activity(username, provider_label, f'{provider_id} — {email}', request.remote_addr)
+            db.log_activity(username, provider_label, _sanitize_log_value(provider_id), request.remote_addr)
         except Exception as log_err:
-            logger.warning(f"google_login: log_activity failed (non-critical): {log_err}")
+            logger.warning("google_login: log_activity failed (non-critical): %s", log_err)
 
         redirect_target = url_for('admin_dashboard') if user_role == 'admin' else url_for('user_dashboard')
         return jsonify({'success': True, 'redirect': redirect_target})
 
     except Exception as e:
-        import traceback
-        logger.error(
-            "google_login error: %s\n%s",
-            str(e),
-            traceback.format_exc(),
-            exc_info=True
-        )
+        logger.error("google_login error: %s", e, exc_info=True)
         return jsonify({'success': False, 'message': 'Authentication failed. Please try again.'}), 401
 
 
@@ -1112,10 +1090,10 @@ def scan_email():
                         "message": "Failed to parse email file."
                     }
         except Exception as e:
-            logger.error(f"Error processing email scan: {e}")
+            logger.error(f"Error processing email scan: {e}", exc_info=True)
             email_result = {
                 "status": "error",
-                "message": f"An error occurred during email parsing: {str(e)}"
+                "message": "An error occurred while parsing the uploaded email file."
             }
             
     return render_template("user_dashboard_v2.html",
@@ -1184,10 +1162,10 @@ def scan_qr():
                         "message": "Failed to extract QR code URLs."
                     }
         except Exception as e:
-            logger.error(f"Error processing QR scan: {e}")
+            logger.error(f"Error processing QR scan: {e}", exc_info=True)
             qr_result = {
                 "status": "error",
-                "message": f"An error occurred during QR scanning: {str(e)}"
+                "message": "An error occurred while scanning the uploaded QR file."
             }
             
     return render_template("user_dashboard_v2.html",
@@ -1201,7 +1179,6 @@ def scan_qr():
 
 
 @app.route("/api/chat", methods=["POST", "OPTIONS"])
-@csrf.exempt
 @rate_limit(max_requests=20, window_seconds=60)
 def api_chat():
     if request.method == "OPTIONS":
@@ -1212,7 +1189,7 @@ def api_chat():
         return jsonify({'error': 'Unauthorized'}), 401
         
     data = request.get_json(silent=True) or {}
-    message = data.get('message', '').strip()
+    message = str(data.get('message', '')).strip()
     
     if not message:
         return jsonify({'error': 'Message is required'}), 400
@@ -1226,14 +1203,14 @@ def api_chat():
     if gemini_key:
         import requests
         try:
-            api_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={gemini_key}"
+            api_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent"
             
             prompt = (
-                f"You are PhishGuard AI, a friendly and professional cybersecurity assistant. "
-                f"Your goal is to help the user understand phishing, quishing, email safety, and how to verify if URLs or files are malicious. "
-                f"Be concise, informative, and security-minded. Do not answer questions completely unrelated to security or IT. "
+                "You are PhishGuard AI, a friendly and professional cybersecurity assistant. "
+                "Your goal is to help the user understand phishing, quishing, email safety, and how to verify if URLs or files are malicious. "
+                "Be concise, informative, and security-minded. Do not answer questions completely unrelated to security or IT.\n"
                 f"User message: {message}\n"
-                f"Assistant reply:"
+                "Assistant reply:"
             )
             
             payload = {
@@ -1246,17 +1223,20 @@ def api_chat():
                 ]
             }
             
-            headers = {"Content-Type": "application/json"}
+            headers = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": gemini_key,
+            }
             response = requests.post(api_url, json=payload, headers=headers, timeout=10)
             
             if response.status_code == 200:
                 resp_data = response.json()
                 try:
-                    reply = resp_data["contents"][0]["parts"][0]["text"].strip()
+                    reply = resp_data["candidates"][0]["content"]["parts"][0]["text"].strip()
                 except Exception as parse_err:
                     logger.error(f"Failed to parse chatbot Gemini response: {parse_err}")
             else:
-                logger.error(f"Chatbot Gemini API returned status {response.status_code}: {response.text}")
+                logger.error(f"Chatbot Gemini API returned status {response.status_code}")
         except Exception as e:
             logger.error(f"Error calling Gemini in chatbot: {e}")
     else:
@@ -1276,7 +1256,6 @@ def api_chat():
 
 
 @app.route("/api/simulate", methods=["POST", "OPTIONS"])
-@csrf.exempt
 @rate_limit(max_requests=10, window_seconds=60)
 def api_simulate():
     if request.method == "OPTIONS":
@@ -1287,8 +1266,8 @@ def api_simulate():
         return jsonify({'error': 'Unauthorized'}), 401
         
     data = request.get_json(silent=True) or {}
-    threat_type = data.get('threat_type', 'all').strip()
-    target_brand = data.get('target_brand', 'Microsoft').strip()
+    threat_type = str(data.get('threat_type', 'all')).strip()
+    target_brand = str(data.get('target_brand', 'Microsoft')).strip()
     
     if threat_type not in ('email', 'domain', 'dom', 'all'):
         return jsonify({'error': 'Invalid threat_type'}), 400
@@ -1305,7 +1284,7 @@ def api_simulate():
         return _apply_cors_headers(response), 200
     except Exception as e:
         logger.error(f"Error in /api/simulate: {e}", exc_info=True)
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': 'Simulation failed'}), 500
 
 
 # ============== API ROUTES ==============
@@ -1364,20 +1343,22 @@ def api_check_url():
     if not valid:
         return api_error('validation_error', status=400, details=error)
 
-    cache_key = f"pred:{normalized_url}"
+    deep_scan = bool(data.get('deep', False))
+    cache_key = f"pred:{'deep:' if deep_scan else ''}{normalized_url}"
     cached = cache_service.get(cache_key)
     if cached is not None:
         return api_success(cached, message='url_checked_cached', status=200)
     
     username = session.get('user', 'api_user')
     try:
-        result = predict(normalized_url, username)
+        result = predict(normalized_url, username, deep=deep_scan)
         # C-31: shorter TTL for unsafe verdicts
         ttl = 60 if result.get('prediction_label') == 'Unsafe' else 900
         cache_service.set(cache_key, result, ttl_seconds=ttl)
         return api_success(result, message='url_checked', status=200)
     except Exception as e:
-        return api_error('prediction_failed', status=500, details=str(e))
+        logger.error("API prediction failed for %s: %s", _sanitize_log_value(normalized_url), e, exc_info=True)
+        return api_error('prediction_failed', status=500, details='Internal prediction error')
 
 
 @app.route("/feedback", methods=["POST", "OPTIONS"])
@@ -1426,6 +1407,11 @@ def api_feedback():
                 'duplicate_feedback', status=409,
                 details='Feedback for this URL and label already recorded',
             )
+        if not db.record_feedback(username, normalized_url, predicted_label, user_label, comment):
+            return api_error(
+                'duplicate_feedback', status=409,
+                details='Feedback for this URL and label already recorded',
+            )
     except Exception as e:
         logger.warning("feedback dedupe check failed: %s", e)
 
@@ -1441,45 +1427,58 @@ def api_feedback():
 
 @app.route("/api/blocklist", methods=["GET"])
 def api_get_blocklist():
-    """Get all blocklisted URLs"""
+    """Get all blocklisted URLs (requires authenticated session)."""
+    if 'user' not in session:
+        return jsonify({'success': False, 'message': 'Unauthorized'}), 401
     blocklist = db.get_blocklist()
+    is_adm = session.get('role') == 'admin'
     return jsonify({
-        'urls': [{'url': b['url'], 'added_by': b['added_by'], 
-                  'reason': b['reason'], 'added_at': b['added_at']} 
-                 for b in blocklist]
+        'urls': [
+            {
+                'url': b['url'],
+                'reason': b['reason'],
+                'added_at': b['added_at'],
+                **({'added_by': b['added_by']} if is_adm else {}),
+            }
+            for b in blocklist
+        ]
     })
 
 
 @app.route("/get_blocklist")
 def get_blocklist():
-    """Return the blocklisted URLs as JSON (legacy endpoint)"""
+    """Return the blocklisted URLs as JSON (requires authenticated session)."""
+    if 'user' not in session:
+        return jsonify({'success': False, 'message': 'Unauthorized'}), 401
     blocklist = db.get_blocklist()
     return jsonify({'urls': [b['url'] for b in blocklist]})
 
 
 @app.route("/api/blocklist/add", methods=["POST"])
-@csrf.exempt
 def api_add_to_blocklist():
     """Add URL to blocklist"""
     if 'user' not in session or session.get('role') != 'admin':
         return jsonify({'success': False, 'message': 'Unauthorized'}), 403
     
-    data = request.get_json()
-    if not data or 'url' not in data:
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data.get('url'):
         return jsonify({'success': False, 'message': 'URL is required'}), 400
     
-    url = data['url']
-    reason = data.get('reason', 'Added by admin')
+    url = str(data['url']).strip()
+    reason = str(data.get('reason', 'Added by admin'))[:300]
     
-    if db.add_to_blocklist(url, session['user'], reason):
-        db.log_activity(session['user'], 'Blocklist Add', url, request.remote_addr)
+    try:
+        added = db.add_to_blocklist(url, session['user'], reason)
+    except ValueError as ve:
+        return jsonify({'success': False, 'message': str(ve)}), 400
+    if added:
+        db.log_activity(session['user'], 'Blocklist Add', _sanitize_log_value(url), request.remote_addr)
         return jsonify({'success': True, 'message': 'URL added to blocklist'})
     return jsonify({'success': False, 'message': 'URL already in blocklist'}), 400
 
 
 @app.route("/api/blocklist/remove", methods=["POST", "OPTIONS"])
 @app.route("/remove_from_blocklist", methods=["POST", "OPTIONS"])
-@csrf.exempt
 def api_remove_from_blocklist():
     """Remove URL from blocklist"""
     if request.method == "OPTIONS":
@@ -1489,13 +1488,13 @@ def api_remove_from_blocklist():
     if 'user' not in session or session.get('role') != 'admin':
         return jsonify({'success': False, 'message': 'Unauthorized'}), 403
     
-    data = request.get_json()
-    if not data or 'url' not in data:
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data.get('url'):
         return jsonify({'success': False, 'message': 'URL is required'}), 400
     
-    url = data['url']
+    url = str(data['url']).strip()
     if db.remove_from_blocklist(url):
-        db.log_activity(session['user'], 'Blocklist Remove', url, request.remote_addr)
+        db.log_activity(session['user'], 'Blocklist Remove', _sanitize_log_value(url), request.remote_addr)
         return jsonify({'success': True, 'message': 'URL removed from blocklist'})
     return jsonify({'success': False, 'message': 'URL not found'}), 404
 
@@ -1504,11 +1503,11 @@ def api_remove_from_blocklist():
 
 @app.route("/api/users", methods=["GET"])
 def api_get_users():
-    """Get all users"""
+    """Get all users (single aggregated query, no N+1)."""
     if 'user' not in session or session.get('role') != 'admin':
         return jsonify({'success': False, 'message': 'Unauthorized'}), 403
     
-    users = db.get_all_users()
+    users = db.get_all_users_with_counts()
     return jsonify({
         'users': [{
             'username': u['username'],
@@ -1517,13 +1516,12 @@ def api_get_users():
             'is_active': u['is_active'],
             'created_at': u['created_at'],
             'last_login': u['last_login'],
-            'url_count': db.get_user_url_count(u['username'])
+            'url_count': u['url_count'],
         } for u in users]
     })
 
 
 @app.route("/api/users/add", methods=["POST", "OPTIONS"])
-@csrf.exempt
 def api_add_user():
     """Add a new user"""
     if request.method == "OPTIONS":
@@ -1533,26 +1531,32 @@ def api_add_user():
     if 'user' not in session or session.get('role') != 'admin':
         return jsonify({'success': False, 'message': 'Unauthorized'}), 403
     
-    data = request.get_json()
-    if not data:
-        return jsonify({'success': False, 'message': 'Data is required'}), 400
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'success': False, 'message': 'JSON object body is required'}), 400
     
-    username = data.get('username')
-    password = data.get('password')
-    email = data.get('email', '')
-    role = data.get('role', 'user')
+    username = str(data.get('username') or '').strip()
+    password = data.get('password') or ''
+    email = str(data.get('email') or '').strip()
+    role = str(data.get('role') or 'user').strip().lower()
     
     if not username or not password:
         return jsonify({'success': False, 'message': 'Username and password required'}), 400
+    if role not in ('user', 'admin'):
+        return jsonify({'success': False, 'message': 'Invalid role; must be user or admin'}), 400
     
-    if db.add_user(username, password, email, role):
-        db.log_activity(session['user'], 'User Add', f'Added user: {username}', request.remote_addr)
+    try:
+        created = db.add_user(username, password, email, role)
+    except ValueError as ve:
+        return jsonify({'success': False, 'message': str(ve)}), 400
+
+    if created:
+        db.log_activity(session['user'], 'User Add', f'Added user: {_sanitize_log_value(username)}', request.remote_addr)
         return jsonify({'success': True, 'message': 'User added successfully'})
     return jsonify({'success': False, 'message': 'Username already exists'}), 400
 
 
 @app.route("/api/users/update", methods=["POST", "OPTIONS"])
-@csrf.exempt
 def api_update_user():
     """Update a user"""
     if request.method == "OPTIONS":
@@ -1562,8 +1566,8 @@ def api_update_user():
     if 'user' not in session or session.get('role') != 'admin':
         return jsonify({'success': False, 'message': 'Unauthorized'}), 403
     
-    data = request.get_json()
-    if not data or 'username' not in data:
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data.get('username'):
         return jsonify({'success': False, 'message': 'Username is required'}), 400
     
     username = data['username']
@@ -1585,13 +1589,12 @@ def api_update_user():
         # C-37: handle non-existent user
         if result == 'not_found':
             return jsonify({'success': False, 'message': 'User not found'}), 404
-        db.log_activity(session['user'], 'User Update', f'Updated user: {username}', request.remote_addr)
+        db.log_activity(session['user'], 'User Update', f'Updated user: {_sanitize_log_value(username)}', request.remote_addr)
         return jsonify({'success': True, 'message': 'User updated successfully'})
     return jsonify({'success': False, 'message': 'No updates provided'}), 400
 
 
 @app.route("/api/users/delete", methods=["POST", "OPTIONS"])
-@csrf.exempt
 def api_delete_user():
     """Delete a user"""
     if request.method == "OPTIONS":
@@ -1601,8 +1604,8 @@ def api_delete_user():
     if 'user' not in session or session.get('role') != 'admin':
         return jsonify({'success': False, 'message': 'Unauthorized'}), 403
     
-    data = request.get_json()
-    if not data or 'username' not in data:
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data.get('username'):
         return jsonify({'success': False, 'message': 'Username is required'}), 400
     
     username = data['username']
@@ -1613,7 +1616,7 @@ def api_delete_user():
     # C-25: handle distinct delete results
     result = db.delete_user(username)
     if result == 'deleted':
-        db.log_activity(session['user'], 'User Delete', f'Deleted user: {username}', request.remote_addr)
+        db.log_activity(session['user'], 'User Delete', f'Deleted user: {_sanitize_log_value(username)}', request.remote_addr)
         return jsonify({'success': True, 'message': 'User deleted successfully'})
     elif result == 'not_allowed':
         return jsonify({'success': False, 'message': 'Admin users cannot be deleted'}), 400
@@ -1629,7 +1632,7 @@ def api_get_activity():
     if 'user' not in session or session.get('role') != 'admin':
         return jsonify({'success': False, 'message': 'Unauthorized'}), 403
     
-    limit = request.args.get('limit', 50, type=int)
+    limit = max(1, min(request.args.get('limit', 50, type=int) or 50, 500))
     activities = db.get_activity_log(limit)
     return jsonify({
         'activities': [{
@@ -1682,7 +1685,7 @@ def api_get_history():
     if session['user'] != username and session.get('role') != 'admin':
         return jsonify({'success': False, 'message': 'Unauthorized'}), 403
     
-    limit = request.args.get('limit', 50, type=int)
+    limit = max(1, min(request.args.get('limit', 50, type=int) or 50, 500))
     
     if session.get('role') == 'admin' and username == 'all':
         history = db.get_all_url_checks(limit)
@@ -1702,7 +1705,6 @@ def api_get_history():
 # ============== SETTINGS API ==============
 
 @app.route("/api/settings", methods=["GET", "POST"])
-@csrf.exempt
 def api_settings():
     """Get or update system settings"""
     if 'user' not in session or session.get('role') != 'admin':
@@ -1712,7 +1714,6 @@ def api_settings():
     
     if request.method == "GET":
         try:
-            import json
             if os.path.exists(settings_file):
                 with open(settings_file, 'r') as f:
                     settings = json.load(f)
@@ -1726,18 +1727,26 @@ def api_settings():
                 }
             return jsonify({'success': True, 'settings': settings})
         except Exception as e:
-            return jsonify({'success': False, 'message': str(e)}), 500
+            logger.error("Failed to read settings: %s", e, exc_info=True)
+            return jsonify({'success': False, 'message': 'Failed to load settings'}), 500
     
     else:  # POST
         try:
-            import json
-            data = request.get_json()
+            data = request.get_json(silent=True)
+            if not isinstance(data, dict):
+                return jsonify({'success': False, 'message': 'Settings must be a JSON object'}), 400
+            allowed_keys = {
+                'system_name', 'notification_email', 'max_urls_per_session',
+                'email_notifications', 'auto_blocklist'
+            }
+            sanitized = {k: v for k, v in data.items() if k in allowed_keys}
             with open(settings_file, 'w') as f:
-                json.dump(data, f, indent=2)
+                json.dump(sanitized, f, indent=2)
             db.log_activity(session['user'], 'Settings Update', 'System settings updated', request.remote_addr)
             return jsonify({'success': True, 'message': 'Settings saved successfully'})
         except Exception as e:
-            return jsonify({'success': False, 'message': str(e)}), 500
+            logger.error("Failed to save settings: %s", e, exc_info=True)
+            return jsonify({'success': False, 'message': 'Failed to save settings'}), 500
 
 
 # ============== STATIC PAGES ==============
@@ -1781,6 +1790,8 @@ def contact_admin():
 
 @app.errorhandler(404)
 def not_found(e):
+    if request.path.startswith('/api/'):
+        return api_error('not_found', status=404, details='Endpoint not found')
     return render_template('landing_page_v2.html'), 404
 
 

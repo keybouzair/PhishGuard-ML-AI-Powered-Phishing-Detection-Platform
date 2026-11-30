@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import socket
-import ipaddress
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
@@ -11,32 +9,16 @@ from datetime import datetime
 from urllib.parse import urlparse
 
 import requests
-import whois
 
+try:
+    import whois
+except ImportError:
+    whois = None
+
+from core.url_safety import is_safe_target as _is_safe_target
 from services.cache_service import cache_service
 
 logger = logging.getLogger("phishing_app.enrichment")
-
-# ---------- A-06: SSRF protection ----------
-
-def _is_safe_target(url: str) -> bool:
-    """Block requests to private/reserved IP addresses (mirrors visual_analysis._is_safe_target)."""
-    try:
-        parsed = urlparse(url)
-        if parsed.scheme not in ('http', 'https'):
-            return False
-        hostname = parsed.hostname
-        if not hostname:
-            return False
-        for _fam, _, _, _, sockaddr in socket.getaddrinfo(hostname, None):
-            ip = ipaddress.ip_address(sockaddr[0])
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
-                logger.warning("SSRF blocked in enrichment: %s -> %s", hostname, ip)
-                return False
-        return True
-    except Exception:
-        return False
-
 
 # C-17: whois can block for 10+ seconds; wrap in threadpool with timeout
 _WHOIS_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="whois")
@@ -60,10 +42,15 @@ def compute_domain_metrics(url: str) -> dict:
         response = requests.get(url, timeout=3, allow_redirects=False)
         load_time = (time.time() - start_time) * 1000
         metrics["loading_time_ms"] = f"{load_time:.0f} ms"
-        metrics["uptime_status"] = "Active (99.9%)" if response.status_code < 400 else f"Down HTTP {response.status_code}"
+        metrics["uptime_status"] = (
+            "Active (99.9%)" if response.status_code < 400 else f"Down HTTP {response.status_code}"
+        )
     except Exception:
         metrics["uptime_status"] = "Unreachable"
         metrics["loading_time_ms"] = "Timeout"
+
+    if whois is None:
+        return metrics
 
     # C-17: Wrap whois in ThreadPoolExecutor with 3s timeout
     try:

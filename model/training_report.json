@@ -2,77 +2,72 @@
   "datasets": {
     "raw_data_rows": 253098,
     "phishing_legit_rows": 0,
-    "merged_rows": 253098,
-    "merged_class_distribution": {
+    "url_class_distribution": {
       "0": 129420,
       "1": 123678
     }
   },
   "url_model": {
-    "path": "model/simple_model.pkl",
-    "scaler_path": "model/simple_scaler.pkl",
-    "accuracy": 0.8277095104508277,
-    "train_size": 202472,
-    "test_size": 50618,
+    "path": "model/phishing_pipeline.joblib",
+    "model_type": "HistGradientBoostingClassifier",
+    "feature_count": 18,
+    "features": [
+      "URL_Length",
+      "Host_Length",
+      "Path_Length",
+      "Query_Length",
+      "URL_Depth",
+      "TinyURL",
+      "Prefix/Suffix",
+      "No_Of_Dots",
+      "Subdomain_Count",
+      "Sensitive_Words",
+      "Is_HTTPS",
+      "Suspicious_TLD",
+      "Has_IP",
+      "Has_At_Symbol",
+      "Has_Punycode",
+      "Digit_Ratio",
+      "Special_Char_Ratio",
+      "URL_Entropy"
+    ],
+    "accuracy": 0.9459603643476715,
+    "roc_auc": 0.9871232477101503,
+    "pr_auc": 0.9889308470144416,
+    "cv_roc_auc": 0.9868152815308093,
+    "group_cv_roc_auc": 0.9712158374494118,
+    "decision_threshold": 0.46,
+    "train_size": 202443,
+    "test_size": 50611,
     "report": {
       "0": {
-        "precision": 0.8081660502028943,
-        "recall": 0.869456034615979,
-        "f1-score": 0.8376914630287916,
+        "precision": 0.9279402521536585,
+        "recall": 0.9696337505795086,
+        "f1-score": 0.9483289565660955,
         "support": 25884.0
       },
       "1": {
-        "precision": 0.8516095033156208,
-        "recall": 0.7840219940163338,
-        "f1-score": 0.8164193242816545,
-        "support": 24734.0
+        "precision": 0.9666440332710915,
+        "recall": 0.9211792777126219,
+        "f1-score": 0.9433641879439233,
+        "support": 24727.0
       },
-      "accuracy": 0.8277095104508277,
+      "accuracy": 0.9459603643476715,
       "macro avg": {
-        "precision": 0.8298877767592576,
-        "recall": 0.8267390143161564,
-        "f1-score": 0.8270553936552231,
-        "support": 50618.0
+        "precision": 0.947292142712375,
+        "recall": 0.9454065141460652,
+        "f1-score": 0.9458465722550093,
+        "support": 50611.0
       },
       "weighted avg": {
-        "precision": 0.8293942767090814,
-        "recall": 0.8277095104508277,
-        "f1-score": 0.8272970365447013,
-        "support": 50618.0
+        "precision": 0.9468497460520355,
+        "recall": 0.9459603643476715,
+        "f1-score": 0.945903321156393,
+        "support": 50611.0
       }
     }
   },
-  "text_model": {
-    "path": "model/text_phishing_model.pkl",
-    "accuracy": 0.9816278150928487,
-    "train_size": 202478,
-    "test_size": 50620,
-    "report": {
-      "0": {
-        "precision": 0.9816258781749402,
-        "recall": 0.9824602070777314,
-        "f1-score": 0.9820428654180343,
-        "support": 25884.0
-      },
-      "1": {
-        "precision": 0.9816298454317391,
-        "recall": 0.9807567917205692,
-        "f1-score": 0.9811931243680485,
-        "support": 24736.0
-      },
-      "accuracy": 0.9816278150928487,
-      "macro avg": {
-        "precision": 0.9816278618033396,
-        "recall": 0.9816084993991503,
-        "f1-score": 0.9816179948930415,
-        "support": 50620.0
-      },
-      "weighted avg": {
-        "precision": 0.9816278168170615,
-        "recall": 0.9816278150928487,
-        "f1-score": 0.9816276304395188,
-        "support": 50620.0
-      }
-    }
-  }
+  "text_model": null,
+  "feature_importance_path": "model/feature_importance.json",
+  "model_manifest_path": "model/MODEL_MANIFEST.json"
 }

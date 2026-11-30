@@ -15,7 +15,10 @@ from datetime import datetime, timedelta
 from functools import wraps
 from typing import Optional, Dict, Tuple
 from flask import request, jsonify, session
-import pyotp
+try:
+    import pyotp
+except ImportError:
+    pyotp = None
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
@@ -43,18 +46,23 @@ class RateLimiter:
     def __init__(self, db_path=DATABASE_PATH):
         self.db_path = db_path
         self._init_table()
-    
+
+    def _connect(self):
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
+
     def _init_table(self):
         """Initialize rate limiting table"""
-        conn = sqlite3.connect(self.db_path)
+        conn = self._connect()
         cursor = conn.cursor()
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS rate_limits (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 identifier TEXT NOT NULL,
                 endpoint TEXT NOT NULL,
-                timestamp REAL NOT NULL,
-                UNIQUE(identifier, endpoint, timestamp)
+                timestamp REAL NOT NULL
             )
         ''')
         cursor.execute('''
@@ -78,7 +86,7 @@ class RateLimiter:
         Returns:
             Tuple of (is_allowed, rate_limit_info)
         """
-        conn = sqlite3.connect(self.db_path)
+        conn = self._connect()
         cursor = conn.cursor()
         
         current_time = time.time()
@@ -92,10 +100,11 @@ class RateLimiter:
         
         count = cursor.fetchone()[0]
         
-        # Clean up old entries
-        cursor.execute('''
-            DELETE FROM rate_limits WHERE timestamp < ?
-        ''', (window_start - 3600,))  # Clean entries older than 1 hour
+        # Opportunistic cleanup (avoid write-lock on every request)
+        if int(current_time) % 20 == 0:
+            cursor.execute('''
+                DELETE FROM rate_limits WHERE timestamp < ?
+            ''', (window_start - 3600,))
         
         info = {
             'limit': max_requests,
@@ -109,11 +118,14 @@ class RateLimiter:
             conn.close()
             return False, info
         
-        # Log this request
-        cursor.execute('''
-            INSERT INTO rate_limits (identifier, endpoint, timestamp)
-            VALUES (?, ?, ?)
-        ''', (identifier, endpoint, current_time))
+        # Log this request (ignore legacy UNIQUE timestamp constraint if pre-existing DB)
+        try:
+            cursor.execute('''
+                INSERT INTO rate_limits (identifier, endpoint, timestamp)
+                VALUES (?, ?, ?)
+            ''', (identifier, endpoint, current_time))
+        except sqlite3.IntegrityError:
+            pass
         
         conn.commit()
         conn.close()
@@ -123,7 +135,7 @@ class RateLimiter:
     
     def get_usage(self, identifier: str, endpoint: str = None) -> Dict:
         """Get rate limit usage for an identifier"""
-        conn = sqlite3.connect(self.db_path)
+        conn = self._connect()
         cursor = conn.cursor()
         
         current_time = time.time()
@@ -157,15 +169,8 @@ def rate_limit(max_requests: int = 100, window_seconds: int = 60):
     def decorator(f):
         @wraps(f)
         def decorated_function(*args, **kwargs):
-            # Get identifier (IP or user)
-            # C-12: Proxy-aware rate limiting
-            identifier = request.headers.get('X-Forwarded-For', request.remote_addr)
-            if identifier and ',' in identifier:
-                identifier = identifier.split(',')[0].strip()
-                
-            if 'user' in session:
-                identifier = session['user']
-            
+            # Trust ProxyFix-resolved remote_addr (do not read raw X-Forwarded-For header)
+            identifier = session.get('user') or request.remote_addr or 'unknown'
             endpoint = request.endpoint or request.path
             
             allowed, info = limiter.is_allowed(
@@ -224,6 +229,8 @@ class TwoFactorAuth:
             Dictionary with secret key and QR code provisioning URI
         """
         # Generate secret key
+        if pyotp is None:
+            raise RuntimeError("pyotp is required for 2FA setup")
         secret = pyotp.random_base32()
         
         # Generate backup codes
@@ -293,14 +300,15 @@ class TwoFactorAuth:
         secret, backup_codes_json = result
         
         # Check TOTP
-        totp = pyotp.TOTP(secret)
-        if totp.verify(token, valid_window=1):
-            cursor.execute('''
-                UPDATE user_2fa SET last_used = ? WHERE username = ?
-            ''', (datetime.now(), username))
-            conn.commit()
-            conn.close()
-            return True
+        if pyotp is not None:
+            totp = pyotp.TOTP(secret)
+            if totp.verify(token, valid_window=1):
+                cursor.execute('''
+                    UPDATE user_2fa SET last_used = ? WHERE username = ?
+                ''', (datetime.now(), username))
+                conn.commit()
+                conn.close()
+                return True
         
         # Check backup codes
         try:

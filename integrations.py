@@ -99,7 +99,7 @@ class WebhookManager:
             Dictionary with webhook info
         """
         # C-33: Validate URL scheme and safety against SSRF
-        from services.visual_analysis import _is_safe_target
+        from core.url_safety import is_safe_target as _is_safe_target
         if not url or not (url.startswith('http://') or url.startswith('https://')):
             raise ValueError("Invalid URL scheme. Only http and https are allowed.")
         if not _is_safe_target(url):
@@ -179,11 +179,16 @@ class WebhookManager:
             
             for attempt in range(retry_count):
                 try:
+                    from core.url_safety import is_safe_target as _is_safe_target
+                    if not _is_safe_target(url):
+                        response_body = "Blocked unsafe webhook target"
+                        break
                     response = requests.post(
                         url,
                         json=payload,
                         headers=headers,
-                        timeout=10
+                        timeout=10,
+                        allow_redirects=False,
                     )
                     response_code = response.status_code
                     response_body = response.text[:500]

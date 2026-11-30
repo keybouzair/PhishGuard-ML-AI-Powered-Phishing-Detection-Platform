@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8"/>
   <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+  <meta name="csrf-token" content="{{ csrf_token() }}"/>
   <title>Admin Dashboard — PhishGuard-ML</title>
   <meta name="description" content="PhishGuard-ML admin command center."/>
   <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
@@ -593,7 +594,8 @@
       requestAnimationFrame(()=>{ t.style.opacity='1'; t.style.transform='translateY(0)'; });
       setTimeout(()=>{ t.style.opacity='0'; t.style.transform='translateY(16px)'; setTimeout(()=>t.remove(),300); },4000);
     }
-    function escapeHtml(s){ const d=document.createElement('div'); d.textContent=s; return d.innerHTML; }
+    function getCsrfToken(){ const m=document.querySelector('meta[name="csrf-token"]'); return m ? m.getAttribute('content') : ''; }
+    function escapeHtml(s){ return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 
     // Users filter (static Jinja rows)
     let allUserRows = [];
@@ -623,16 +625,19 @@
             <td class="px-5 py-3.5"><code class="text-error text-xs bg-error/8 px-2 py-0.5 rounded">${escapeHtml(url)}</code></td>
             <td class="px-5 py-3.5 text-on-surface-variant text-sm">${new Date().toLocaleDateString()}</td>
             <td class="px-5 py-3.5 text-right">
-              <button onclick="removeFromBlocklist('${escapeHtml(url)}')" class="text-xs text-error border border-error/20 bg-error/5 hover:bg-error/15 px-3 py-1.5 rounded-lg transition-all flex items-center gap-1 ml-auto"><span class="material-symbols-outlined text-xs">delete</span> Remove</button>
+              <button type="button" data-remove-url="${escapeHtml(url)}" class="remove-blocklist-btn text-xs text-error border border-error/20 bg-error/5 hover:bg-error/15 px-3 py-1.5 rounded-lg transition-all flex items-center gap-1 ml-auto"><span class="material-symbols-outlined text-xs">delete</span> Remove</button>
             </td>
           </tr>`).join('');
+        tbody.querySelectorAll('.remove-blocklist-btn').forEach(btn=>{
+          btn.addEventListener('click',()=>removeFromBlocklist(btn.dataset.removeUrl));
+        });
       }catch(e){ showToast('Error loading blocklist','danger'); }
     }
 
     async function removeFromBlocklist(url){
       if(!confirm('Remove this URL from the blocklist?')) return;
       try{
-        const r=await fetch('/remove_from_blocklist',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
+        const r=await fetch('/remove_from_blocklist',{method:'POST',headers:{'Content-Type':'application/json','X-CSRFToken':getCsrfToken()},body:JSON.stringify({url})});
         const res=await r.json();
         if(res.success){ showToast('URL removed'); loadBlocklistDynamic(); }
         else showToast('Error: '+res.message,'danger');
@@ -644,7 +649,7 @@
       const reason=document.getElementById('blocklistReason').value||'Added by admin';
       if(!url){ showToast('Please enter a URL','warning'); return; }
       try{
-        const r=await fetch('/api/blocklist/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,reason})});
+        const r=await fetch('/api/blocklist/add',{method:'POST',headers:{'Content-Type':'application/json','X-CSRFToken':getCsrfToken()},body:JSON.stringify({url,reason})});
         const res=await r.json();
         if(res.success){ showToast('URL blocked'); closeModal('addBlocklistModal'); document.getElementById('blocklistUrl').value=''; loadBlocklistDynamic(); }
         else showToast('Error: '+res.message,'danger');
@@ -667,7 +672,7 @@
       const role=document.getElementById('newRole').value;
       if(!username||!password){ showToast('Username and password required','warning'); return; }
       try{
-        const r=await fetch('/api/users/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password,email,role})});
+        const r=await fetch('/api/users/add',{method:'POST',headers:{'Content-Type':'application/json','X-CSRFToken':getCsrfToken()},body:JSON.stringify({username,password,email,role})});
         const res=await r.json();
         if(res.success){ showToast('User added'); closeModal('addUserModal'); location.reload(); }
         else showToast('Error: '+res.message,'danger');
@@ -680,7 +685,7 @@
       const email=document.getElementById('editEmail').value;
       const isActive=document.getElementById('editIsActive').checked;
       try{
-        const r=await fetch('/api/users/update',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password,email,is_active:isActive})});
+        const r=await fetch('/api/users/update',{method:'POST',headers:{'Content-Type':'application/json','X-CSRFToken':getCsrfToken()},body:JSON.stringify({username,password,email,is_active:isActive})});
         const res=await r.json();
         if(res.success){ showToast('User updated'); closeModal('editUserModal'); location.reload(); }
         else showToast('Error: '+res.message,'danger');
@@ -690,7 +695,7 @@
     async function deleteUser(username){
       if(!confirm(`Delete user "${username}"?`)) return;
       try{
-        const r=await fetch('/api/users/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username})});
+        const r=await fetch('/api/users/delete',{method:'POST',headers:{'Content-Type':'application/json','X-CSRFToken':getCsrfToken()},body:JSON.stringify({username})});
         const res=await r.json();
         if(res.success){ showToast('User deleted'); location.reload(); }
         else showToast('Error: '+res.message,'danger');
@@ -704,7 +709,7 @@
         if(!data.activities||!data.activities.length){ tbody.innerHTML='<tr><td colspan="5" class="px-5 py-10 text-center text-on-surface-variant text-sm">No activity recorded</td></tr>'; return; }
         tbody.innerHTML=data.activities.map(a=>`
           <tr class="hover:bg-white/3 transition-colors">
-            <td class="px-5 py-3.5 text-sm text-on-surface-variant">${a.timestamp}</td>
+            <td class="px-5 py-3.5 text-sm text-on-surface-variant">${escapeHtml(a.timestamp)}</td>
             <td class="px-5 py-3.5 text-sm font-semibold text-on-surface">${escapeHtml(a.username)}</td>
             <td class="px-5 py-3.5"><span class="text-[10px] font-bold bg-primary/10 text-primary border border-primary/20 px-2 py-0.5 rounded-full">${escapeHtml(a.action)}</span></td>
             <td class="px-5 py-3.5 text-sm text-on-surface-variant">${escapeHtml(a.details||'—')}</td>
@@ -730,7 +735,7 @@
       e.preventDefault();
       const settings={system_name:document.getElementById('systemName').value,notification_email:document.getElementById('notificationEmail').value,max_urls_per_session:parseInt(document.getElementById('maxUrls').value),email_notifications:document.getElementById('emailNotifications').checked,auto_blocklist:document.getElementById('autoBlocklist').checked};
       try{
-        const r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(settings)});
+        const r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json','X-CSRFToken':getCsrfToken()},body:JSON.stringify(settings)});
         const res=await r.json();
         if(res.success) showToast('Settings saved');
         else showToast('Error: '+res.message,'danger');
