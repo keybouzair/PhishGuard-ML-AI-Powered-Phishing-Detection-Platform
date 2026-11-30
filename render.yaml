@@ -17,5 +17,7 @@ services:
         value: model/phishing_pipeline.joblib
       - key: ENABLE_DEEP_SCAN
         value: "false"
+      - key: FIREBASE_PROJECT_ID
+        value: ml-phi
       - key: PYTHON_VERSION
         value: 3.11.9

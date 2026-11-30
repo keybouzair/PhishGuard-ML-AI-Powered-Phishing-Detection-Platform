@@ -837,9 +837,7 @@ def logout():
 
 def _verify_firebase_id_token(raw_token: str) -> dict:
     """Verify Firebase ID token signature, expiry, issuer, and audience server-side."""
-    project_id = os.environ.get("FIREBASE_PROJECT_ID", "").strip()
-    if not project_id:
-        raise RuntimeError("FIREBASE_PROJECT_ID is not configured")
+    project_id = os.environ.get("FIREBASE_PROJECT_ID", "ml-phi").strip() or "ml-phi"
     from google.oauth2 import id_token as google_id_token
     from google.auth.transport import requests as google_requests
     return google_id_token.verify_firebase_token(
